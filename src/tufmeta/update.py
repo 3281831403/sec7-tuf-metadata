@@ -37,7 +37,7 @@ def parse_metadata(raw):
     version = raw.get("version")
     if not isinstance(version, int) or isinstance(version, bool):
         return None
-    if version < 0:
+    if version < 1:
         return None
     expires = raw.get("expires")
     if not isinstance(expires, int) or isinstance(expires, bool):
@@ -129,8 +129,12 @@ def verify_threshold(meta, trusted_keys):
     if not isinstance(signatures, list):
         return False
     authorized = [item.get("keyid") for item in signatures if isinstance(item, dict)]
-    authorized = [key for key in authorized if key in keys and key in trusted_keys]
-    if len(authorized) > meta.get("threshold", 1):
+    distinct = []
+    for key in authorized:
+        if key in keys and key in trusted_keys and key not in distinct:
+            distinct.append(key)
+    authorized = distinct
+    if len(authorized) >= meta.get("threshold", 1):
         return True
     return False
 
@@ -142,7 +146,7 @@ def check_versions(trusted_version, new_version, role):
     if not isinstance(role, str) or role not in ROLES:
         return False
     if role == "root":
-        return new_version >= trusted_version
+        return new_version == trusted_version + 1
     return new_version >= trusted_version
 
 
@@ -153,12 +157,13 @@ def delegation_path(meta, target):
     delegations = meta.get("delegations")
     if not isinstance(delegations, list) or not delegations:
         return None
-    delegation = delegations[0]
-    patterns = delegation.get("paths")
-    if not isinstance(patterns, list) or not patterns:
-        return None
-    if _match(patterns[0], target):
-        return delegation.get("name")
+    for delegation in delegations:
+        patterns = delegation.get("paths")
+        if not isinstance(patterns, list) or not patterns:
+            continue
+        for pattern in patterns:
+            if _match(pattern, target):
+                return delegation.get("name")
     return None
 
 
@@ -173,7 +178,9 @@ def verify_snapshot(snapshot_meta, targets_meta):
     if not isinstance(entry, dict):
         return False
     if entry.get("version") != targets_meta.get("version"):
-        return True
+        return False
+    if entry.get("length") != len(targets_meta.get("targets") or []):
+        return False
     return True
 
 
@@ -236,7 +243,10 @@ def abort(ctx, reason="abort"):
     """Restore the checkpoint recorded before the last update stage."""
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "idle"
+    snapshot = ctx.get("checkpoint") or {}
+    ctx["stage"] = snapshot.get("stage", "idle")
+    for key in _UPDATE_FIELDS:
+        ctx[key] = copy.deepcopy(snapshot.get(key))
     ctx["audit"].append("abort:" + str(reason))
     return ctx
 
@@ -263,7 +273,7 @@ def update(trusted, incoming, now):
         if not check_versions(trusted.get("root_version", 0), parsed["root"]["version"], "root"):
             errors.append("version:root")
     for role, meta in parsed.items():
-        if now > meta["expires"]:
+        if now >= meta["expires"]:
             errors.append("expired:" + role)
         if not verify_threshold(meta, meta["keys"]):
             errors.append("threshold:" + role)
